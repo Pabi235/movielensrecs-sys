@@ -1,0 +1,58 @@
+# Baseline Configuration (Popularity, Matrix Factorization, and Simple Cosine Two-Tower)
+experiment_name: "baseline_benchmark"
+seed: 42
+
+data:
+  ratings_csv_path: "./ml-20m/ratings.csv"
+  movies_csv_path: "./ml-20m/movies.csv"
+  artifacts_dir: "./artifacts/baseline"
+  positive_rating_threshold: 3.5
+  split_strategy: "leave_k_out"   # Options: "leave_k_out", "global_temporal"
+  min_interactions_for_eval: 6
+  k_val: 2
+  k_test: 2
+  global_val_quantile: 0.90
+  global_test_quantile: 0.95
+  max_history_len: 50
+
+sampling:
+  smoothing_alpha: 1.0            # Q(i) proportional to count(i)^alpha
+  num_explicit_negatives: 64
+  strategy: "in_batch"            # Options: "in_batch", "uniform", "popularity", "mixed"
+  uniform_mix_ratio: 0.25
+
+model:
+  model_type: "matrix_factorization"  # Options: "popularity", "matrix_factorization", "simple_two_tower"
+  embedding_dim: 64
+  normalize_embeddings: false
+
+loss:
+  type: "in_batch_contrastive"    # Options: "in_batch_contrastive", "sampled_softmax"
+  temperature: 0.10
+  use_logq: false
+  mask_duplicates: true
+  mask_known_positives: true
+
+training:
+  learning_rate: 0.001
+  weight_decay: 0.00001
+  max_grad_norm: 5.0
+  batch_size: 1024
+  epochs: 20
+  num_workers: 2
+  early_stopping_patience: 5
+  primary_metric: "NDCG@20"
+
+evaluation:
+  ks: [1, 5, 10, 20, 50, 100]
+  user_batch_size: 512
+  eval_every_n_epochs: 1
+
+wandb:
+  enabled: true
+  project: "movielens-two-tower"
+  entity: null                    # Set to your W&B username or team name, or leave null for default
+  group: "baselines"
+  tags: ["baseline", "movielens-20m"]
+  log_model: false                # Set true to upload best_model.pt as a W&B artifact
+  mode: "online"                  # Options: "online", "offline", "disabled"

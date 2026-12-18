@@ -1,0 +1,30 @@
+# Python / Virtualenvs
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+dist/
+build/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Datasets & Large Artifacts (do NOT commit to Git)
+ml-20m/
+datasets/
+artifacts/
+pt_artifacts_logq/
+*.csv
+*.zip
+*.pt
+*.pth
+
+# Weights & Biases local logs
+wandb/
+
+# OS / Personal files
+.DS_Store
+*.pdf
