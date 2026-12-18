@@ -8,30 +8,41 @@ from recommender.losses.sampled_softmax import SampledSoftmaxLoss
 
 def test_logq_correction_operates_on_candidate_columns():
     """
-    Invariant: Subtracting log(Q) must penalize high-probability (popular) negative
-    candidate columns relative to low-probability (rare) candidate columns.
+    Invariant: Subtracting log(Q) must broadcast across candidate columns (dim=1),
+    matching raw_logits - log(Q).unsqueeze(0) (not row-wise and not raw logits).
     """
     u_emb = torch.tensor([[1.0, 0.0], [0.0, 1.0]])
-    i_emb = torch.tensor([[1.0, 0.0], [1.0, 0.0]])  # Both items have identical raw similarity to user 0
+    i_emb = torch.tensor([[1.0, 0.0], [0.8, 0.6]])
     item_ids = torch.tensor([10, 20])
+    temperature = 0.1
 
-    # Case A: Negative candidate (col 1) has tiny Q -> large boost (-log Q is huge) -> higher loss for row 0
-    probs_rare_neg = torch.tensor([0.5, 1e-4])
-    # Case B: Negative candidate (col 1) has high Q -> small boost -> lower loss for row 0
-    probs_pop_neg = torch.tensor([1e-4, 0.5])
+    probs_skewed = torch.tensor([0.5, 1e-4])
+    probs_uniform = torch.tensor([0.5, 0.5])
 
     loss_fn = InBatchRetrievalLoss(
-        temperature=0.1,
+        temperature=temperature,
         use_logq=True,
         mask_duplicates=True,
         mask_known_positives=False,
     )
-    loss_a, diag_a = loss_fn(u_emb, i_emb, item_ids, item_probs=probs_rare_neg)
-    loss_b, diag_b = loss_fn(u_emb, i_emb, item_ids, item_probs=probs_pop_neg)
+    loss_skewed, diag_skewed = loss_fn(u_emb, i_emb, item_ids, item_probs=probs_skewed)
+    loss_uniform, diag_uniform = loss_fn(u_emb, i_emb, item_ids, item_probs=probs_uniform)
 
-    assert not torch.isclose(loss_a, loss_b)
-    # Raw losses must be identical because raw embeddings and temperatures are identical
-    assert abs(diag_a["raw_loss"] - diag_b["raw_loss"]) < 1e-5
+    # Exact column-wise reference calculation
+    u_norm = torch.nn.functional.normalize(u_emb, dim=-1)
+    i_norm = torch.nn.functional.normalize(i_emb, dim=-1)
+    raw_logits = (u_norm @ i_norm.T) / temperature
+    expected_col_loss = torch.nn.functional.cross_entropy(
+        raw_logits - torch.log(probs_skewed).unsqueeze(0),
+        torch.arange(2),
+    )
+
+    assert torch.isclose(loss_skewed, expected_col_loss, atol=1e-5)
+    assert not torch.isclose(loss_skewed, loss_uniform)
+    # Uniform Q adds the same constant to every column, so corrected loss equals raw loss
+    assert abs(loss_uniform.item() - diag_uniform["raw_loss"]) < 1e-5
+    # Raw losses must be identical regardless of Q
+    assert abs(diag_skewed["raw_loss"] - diag_uniform["raw_loss"]) < 1e-5
 
 
 def test_multi_positive_in_batch_loss_handles_multiple_positives():
