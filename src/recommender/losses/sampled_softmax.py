@@ -40,6 +40,7 @@ class SampledSoftmaxLoss(nn.Module):
         user_ids: Optional[torch.Tensor] = None,
         user_positives: Optional[Dict[int, Set[int]]] = None,
         known_positive_lookup: Optional[Any] = None,
+        pre_normalized: bool = False,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         """
         Args:
@@ -52,7 +53,7 @@ class SampledSoftmaxLoss(nn.Module):
             neg_item_probs: [B, M] optional Q(i^-)
         """
         batch_size = user_embeddings.size(0)
-        if self.normalize_embeddings:
+        if self.normalize_embeddings and not pre_normalized:
             user_embeddings = F.normalize(user_embeddings, dim=-1)
             pos_item_embeddings = F.normalize(pos_item_embeddings, dim=-1)
             neg_item_embeddings = F.normalize(neg_item_embeddings, dim=-1)
@@ -85,7 +86,7 @@ class SampledSoftmaxLoss(nn.Module):
                     torch.tensor(cols_m, dtype=torch.long, device=invalid_neg_mask.device),
                 ] = True
 
-        mask_fill_val = torch.finfo(neg_logits.dtype).min
+        mask_fill_val = -1e4 if neg_logits.dtype == torch.float16 else -1e9
         raw_neg_logits = neg_logits.masked_fill(invalid_neg_mask, mask_fill_val)
         raw_all_logits = torch.cat([pos_logits, raw_neg_logits], dim=1)
 

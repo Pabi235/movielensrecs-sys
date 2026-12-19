@@ -193,6 +193,12 @@ class ModelTrainer:
                 unique_neg_embeds = self.model.movie_tower(unique_neg_ids)
             else:
                 unique_neg_embeds = self.model.movie_embedding(unique_neg_ids)
+
+            pre_norm = bool(getattr(self.loss_fn, "normalize_embeddings", False))
+            if pre_norm:
+                user_embeds = nn.functional.normalize(user_embeds, dim=-1)
+                pos_embeds = nn.functional.normalize(pos_embeds, dim=-1)
+                unique_neg_embeds = nn.functional.normalize(unique_neg_embeds, dim=-1)
             neg_embeds = unique_neg_embeds[inv_idx]
 
             loss, diagnostics = self.loss_fn(
@@ -206,6 +212,7 @@ class ModelTrainer:
                 user_ids=user_indices,
                 user_positives=self.train_user_positives,
                 known_positive_lookup=self.known_positive_lookup,
+                pre_normalized=pre_norm,
             )
             return loss, diagnostics, batch_size
 
@@ -264,14 +271,23 @@ class ModelTrainer:
             total=total_batches,
             desc=f"Epoch {self.epoch + 1}/{self.config['epochs']} [Train]",
         )
+        skipped_non_finite = 0
         for batch in pbar:
             loss, diag, b_size = self._step_batch(batch)
+            if not torch.isfinite(loss):
+                skipped_non_finite += 1
+                self.optimizer.zero_grad(set_to_none=True)
+                continue
 
             self.optimizer.zero_grad(set_to_none=True)
             loss.backward()
             grad_norm = torch.nn.utils.clip_grad_norm_(
                 self.model.parameters(), self.config.get("max_grad_norm", 5.0)
             )
+            if not torch.isfinite(grad_norm):
+                skipped_non_finite += 1
+                self.optimizer.zero_grad(set_to_none=True)
+                continue
             self.optimizer.step()
 
             total_samples += b_size
@@ -286,6 +302,12 @@ class ModelTrainer:
                     "loss": f"{diag['loss']:.4f}",
                     "raw": f"{diag['raw_loss']:.4f}",
                 })
+
+        if skipped_non_finite > 0:
+            print(
+                f"  Warning: skipped {skipped_non_finite} batch(es) with non-finite loss/grad "
+                f"in Epoch {self.epoch + 1}."
+            )
 
         return {
             "train_loss": weighted_corrected_loss / max(total_samples, 1),

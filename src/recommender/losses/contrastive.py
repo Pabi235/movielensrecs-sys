@@ -80,7 +80,7 @@ class InBatchRetrievalLoss(nn.Module):
                 & ~diagonal
             )
 
-        mask_fill_val = torch.finfo(raw_logits.dtype).min
+        mask_fill_val = -1e4 if raw_logits.dtype == torch.float16 else -1e9
         masked_raw_logits = raw_logits.masked_fill(invalid_negatives, mask_fill_val)
 
         if self.use_logq:
