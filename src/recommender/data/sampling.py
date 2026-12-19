@@ -212,6 +212,16 @@ class NegativeSampler:
                 probs = base
 
         self.sampling_probs = probs / probs.sum()
+        self._device_probs_cache: Dict[torch.device, torch.Tensor] = {}
+
+    def _get_probs_on(self, device: Optional[torch.device]) -> torch.Tensor:
+        if device is None:
+            return self.sampling_probs
+        cached = self._device_probs_cache.get(device)
+        if cached is None:
+            cached = self.sampling_probs.to(device)
+            self._device_probs_cache[device] = cached
+        return cached
 
     def sample(
         self,
@@ -223,9 +233,7 @@ class NegativeSampler:
         Samples [batch_size, num_negatives] negative item IDs according to Q(i)
         and returns (sampled_item_ids, sampled_item_probs).
         """
-        probs = self.sampling_probs
-        if device is not None:
-            probs = probs.to(device)
+        probs = self._get_probs_on(device)
 
         sampled_flat = torch.multinomial(
             probs,
@@ -238,5 +246,5 @@ class NegativeSampler:
 
     def get_item_probs(self, item_ids: torch.Tensor) -> torch.Tensor:
         """Returns Q(i) under this sampler's distribution for arbitrary item_ids."""
-        probs = self.sampling_probs.to(item_ids.device)
+        probs = self._get_probs_on(item_ids.device)
         return probs[item_ids]

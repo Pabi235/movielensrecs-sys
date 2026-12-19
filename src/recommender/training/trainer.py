@@ -184,12 +184,16 @@ class ModelTrainer:
             )
             pos_probs = self.negative_sampler.get_item_probs(movie_indices)
             user_embeds, pos_embeds = self.model(user_indices, movie_indices)
+            # Deduplicate sampled negative IDs before encoding (avoids redundant MLP work
+            # when B*M >> catalog size, while preserving exact gradients via gather).
+            unique_neg_ids, inv_idx = torch.unique(neg_ids, return_inverse=True)
             if hasattr(self.model, "encode_movie"):
-                neg_embeds = self.model.encode_movie(neg_ids.view(-1)).view(batch_size, num_negs, -1)
+                unique_neg_embeds = self.model.encode_movie(unique_neg_ids)
             elif hasattr(self.model, "movie_tower"):
-                neg_embeds = self.model.movie_tower(neg_ids.view(-1)).view(batch_size, num_negs, -1)
+                unique_neg_embeds = self.model.movie_tower(unique_neg_ids)
             else:
-                neg_embeds = self.model.movie_embedding(neg_ids)
+                unique_neg_embeds = self.model.movie_embedding(unique_neg_ids)
+            neg_embeds = unique_neg_embeds[inv_idx]
 
             loss, diagnostics = self.loss_fn(
                 user_embeddings=user_embeds,
