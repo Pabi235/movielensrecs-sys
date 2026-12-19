@@ -8,6 +8,7 @@ from recommender.data.preprocessing import (
     load_and_prepare_data,
 )
 from recommender.data.sampling import (
+    KnownPositiveLookup,
     NegativeSampler,
     build_known_positive_mask,
     compute_item_sampling_probabilities,
@@ -19,6 +20,7 @@ __all__ = [
     "build_interaction_indices",
     "extract_movie_metadata_and_user_history",
     "compute_item_sampling_probabilities",
+    "KnownPositiveLookup",
     "build_known_positive_mask",
     "NegativeSampler",
     "MovieLensDataset",

@@ -73,12 +73,21 @@ def evaluate_full_catalog(
         scores = user_embeddings @ item_embeddings.T
         batch_user_ids = user_batch.cpu().tolist()
 
-        # Exclude historical interactions per user
+        # Exclude historical interactions per user using a single vectorized GPU index write
+        rows_to_mask: List[int] = []
+        cols_to_mask: List[int] = []
         for row, user_id in enumerate(batch_user_ids):
-            for seen_item_id in seen_items.get(int(user_id), set()):
-                col = item_to_col.get(int(seen_item_id))
-                if col is not None:
-                    scores[row, col] = float("-inf")
+            seen = seen_items.get(int(user_id))
+            if seen:
+                for seen_item_id in seen:
+                    col = item_to_col.get(int(seen_item_id))
+                    if col is not None:
+                        rows_to_mask.append(row)
+                        cols_to_mask.append(col)
+        if rows_to_mask:
+            row_idx = torch.tensor(rows_to_mask, dtype=torch.long, device=dev)
+            col_idx = torch.tensor(cols_to_mask, dtype=torch.long, device=dev)
+            scores[row_idx, col_idx] = float("-inf")
 
         top_indices = torch.topk(scores, k=max_k, dim=1).indices
         top_item_ids = candidate_item_ids[top_indices].cpu().tolist()

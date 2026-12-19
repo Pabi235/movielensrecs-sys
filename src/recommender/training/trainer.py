@@ -10,7 +10,12 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from recommender.config import set_seed
-from recommender.data.sampling import NegativeSampler, build_known_positive_mask
+from recommender.data.datasets import MovieLensDataset
+from recommender.data.sampling import (
+    KnownPositiveLookup,
+    NegativeSampler,
+    build_known_positive_mask,
+)
 from recommender.evaluation.retrieval import evaluate_full_catalog
 from recommender.losses.contrastive import InBatchRetrievalLoss, MultiPositiveInBatchLoss
 from recommender.losses.sampled_softmax import SampledSoftmaxLoss
@@ -100,6 +105,7 @@ class ModelTrainer:
         val_ground_truth: Dict[int, Set[int]],
         candidate_item_ids: torch.Tensor,
         negative_sampler: Optional[NegativeSampler] = None,
+        known_positive_lookup: Optional[KnownPositiveLookup] = None,
     ):
         self.model = model
         self.train_loader = train_loader
@@ -110,6 +116,11 @@ class ModelTrainer:
         self.val_ground_truth = val_ground_truth
         self.candidate_item_ids = candidate_item_ids
         self.negative_sampler = negative_sampler
+        self.known_positive_lookup = (
+            known_positive_lookup
+            if known_positive_lookup is not None
+            else KnownPositiveLookup(train_user_positives, device=device)
+        )
         self.val_user_ids = torch.tensor(
             sorted(val_ground_truth.keys()), dtype=torch.long
         )
@@ -190,6 +201,7 @@ class ModelTrainer:
                 neg_item_probs=neg_probs,
                 user_ids=user_indices,
                 user_positives=self.train_user_positives,
+                known_positive_lookup=self.known_positive_lookup,
             )
             return loss, diagnostics, batch_size
 
@@ -200,6 +212,7 @@ class ModelTrainer:
                 movie_indices,
                 self.train_user_positives,
                 self.device,
+                lookup=self.known_positive_lookup,
             )
 
         user_embeds, movie_embeds = self.model(user_indices, movie_indices)
@@ -212,6 +225,26 @@ class ModelTrainer:
         )
         return loss, diagnostics, batch_size
 
+    def _iter_batches(self, loader: DataLoader, shuffle: bool):
+        """
+        Fast vectorized batch iterator for MovieLensDataset (avoids millions of per-row
+        Python __getitem__ calls), falling back to standard DataLoader iteration otherwise.
+        """
+        dataset = loader.dataset
+        batch_size = loader.batch_size or self.config.get("batch_size", 1024)
+        if isinstance(dataset, MovieLensDataset):
+            n = len(dataset)
+            indices = torch.randperm(n) if shuffle else torch.arange(n, dtype=torch.long)
+            total_batches = (n + batch_size - 1) // batch_size
+
+            def _gen():
+                for start in range(0, n, batch_size):
+                    yield dataset.get_batch(indices[start : start + batch_size])
+
+            return _gen(), total_batches
+
+        return loader, len(loader)
+
     def _train_epoch(self) -> Dict[str, float]:
         self.model.train()
         total_samples = 0
@@ -221,14 +254,16 @@ class ModelTrainer:
         total_grad_norm = 0.0
         num_steps = 0
 
+        batch_iter, total_batches = self._iter_batches(self.train_loader, shuffle=True)
         pbar = tqdm(
-            self.train_loader,
+            batch_iter,
+            total=total_batches,
             desc=f"Epoch {self.epoch + 1}/{self.config['epochs']} [Train]",
         )
         for batch in pbar:
             loss, diag, b_size = self._step_batch(batch)
 
-            self.optimizer.zero_grad()
+            self.optimizer.zero_grad(set_to_none=True)
             loss.backward()
             grad_norm = torch.nn.utils.clip_grad_norm_(
                 self.model.parameters(), self.config.get("max_grad_norm", 5.0)
@@ -242,10 +277,11 @@ class ModelTrainer:
             total_grad_norm += float(grad_norm.item())
             num_steps += 1
 
-            pbar.set_postfix({
-                "loss": f"{diag['loss']:.4f}",
-                "raw": f"{diag['raw_loss']:.4f}",
-            })
+            if num_steps % 50 == 0 or num_steps == total_batches:
+                pbar.set_postfix({
+                    "loss": f"{diag['loss']:.4f}",
+                    "raw": f"{diag['raw_loss']:.4f}",
+                })
 
         return {
             "train_loss": weighted_corrected_loss / max(total_samples, 1),
@@ -261,7 +297,8 @@ class ModelTrainer:
         weighted_corrected_loss = 0.0
         weighted_raw_loss = 0.0
 
-        for batch in self.val_loader:
+        batch_iter, _ = self._iter_batches(self.val_loader, shuffle=False)
+        for batch in batch_iter:
             _, diag, b_size = self._step_batch(batch)
             total_samples += b_size
             weighted_corrected_loss += diag["corrected_loss"] * b_size
@@ -422,6 +459,7 @@ def run_ablation_experiments(
     rows = []
     base_artifacts = Path(base_config.get("artifacts_dir", "./artifacts"))
     default_group = base_config.get("wandb_group") or base_config.get("experiment_name") or "ablations"
+    shared_lookup = KnownPositiveLookup(train_user_positives, device=device)
     for exp_name, overrides in ablation_configs.items():
         print(f"\n{'=' * 70}\nRunning Ablation: {exp_name}\n{'=' * 70}")
         exp_cfg = {
@@ -453,6 +491,7 @@ def run_ablation_experiments(
             val_ground_truth=val_ground_truth,
             candidate_item_ids=candidate_item_ids,
             negative_sampler=negative_sampler,
+            known_positive_lookup=shared_lookup,
         )
         exp_trainer.train()
 

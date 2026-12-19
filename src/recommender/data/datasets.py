@@ -23,21 +23,33 @@ class MovieLensDataset(Dataset):
         raw_users = df["userId"].to_numpy()
         raw_movies = df["movieId"].to_numpy()
 
-        self.user_indices = np.array([user_map[int(u)] for u in raw_users], dtype=np.int64)
-        self.movie_indices = np.array([movie_map[int(m)] for m in raw_movies], dtype=np.int64)
-        self.movie_probs = np.array(
+        self.user_indices = torch.tensor(
+            [user_map[int(u)] for u in raw_users], dtype=torch.long
+        )
+        self.movie_indices = torch.tensor(
+            [movie_map[int(m)] for m in raw_movies], dtype=torch.long
+        )
+        self.movie_probs = torch.tensor(
             [movie_id_to_prob_map.get(int(m), default_prob) for m in raw_movies],
-            dtype=np.float32,
+            dtype=torch.float32,
         )
 
     def __len__(self) -> int:
-        return len(self.user_indices)
+        return self.user_indices.size(0)
 
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
         return {
-            "userId": torch.tensor(self.user_indices[idx], dtype=torch.long),
-            "movieId": torch.tensor(self.movie_indices[idx], dtype=torch.long),
-            "movie_prob": torch.tensor(self.movie_probs[idx], dtype=torch.float32),
+            "userId": self.user_indices[idx],
+            "movieId": self.movie_indices[idx],
+            "movie_prob": self.movie_probs[idx],
+        }
+
+    def get_batch(self, indices: torch.Tensor) -> Dict[str, torch.Tensor]:
+        """Vectorized batch fetch avoiding per-sample Python DataLoader overhead."""
+        return {
+            "userId": self.user_indices[indices],
+            "movieId": self.movie_indices[indices],
+            "movie_prob": self.movie_probs[indices],
         }
 
 

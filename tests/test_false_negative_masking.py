@@ -2,8 +2,9 @@
 
 import torch
 
-from recommender.data.sampling import build_known_positive_mask
+from recommender.data.sampling import KnownPositiveLookup, build_known_positive_mask
 from recommender.losses.contrastive import InBatchRetrievalLoss, mask_duplicate_items
+from recommender.losses.sampled_softmax import SampledSoftmaxLoss
 from recommender.models.two_tower import FeatureEnrichedRetrievalModel, RetrievalModel
 
 
@@ -114,3 +115,52 @@ def test_model_settings_match_instantiated_architecture():
     assert model.user_tower[1].out_features == 96
     assert model.user_tower[3].in_features == 96
     assert model.user_tower[3].out_features == 48
+
+
+def test_vectorized_known_positive_lookup_matches_reference():
+    """Invariant: Vectorized searchsorted KnownPositiveLookup matches Python loop bit-for-bit."""
+    user_positives = {
+        0: {10, 20, 35, 100},
+        1: {20, 50},
+        3: {10, 99, 200},
+        7: set(),
+    }
+    lookup = KnownPositiveLookup(user_positives)
+    batch_users = torch.tensor([0, 1, 2, 3, 7, 0], dtype=torch.long)
+    batch_items = torch.tensor([10, 20, 30, 50, 99, 100], dtype=torch.long)
+
+    ref_mask = build_known_positive_mask(batch_users, batch_items, user_positives)
+    fast_mask = build_known_positive_mask(
+        batch_users, batch_items, user_positives, lookup=lookup
+    )
+    assert torch.equal(ref_mask, fast_mask)
+
+    # Also verify rectangular sampled-negative mask in SampledSoftmaxLoss
+    neg_ids = torch.tensor(
+        [
+            [20, 99, 100, 5],
+            [10, 50, 77, 20],
+            [10, 20, 30, 40],
+            [99, 200, 1, 2],
+            [10, 20, 30, 40],
+            [35, 10, 2, 3],
+        ],
+        dtype=torch.long,
+    )
+    torch.manual_seed(0)
+    u_emb = torch.randn(6, 8)
+    pos_emb = torch.randn(6, 8)
+    neg_emb = torch.randn(6, 4, 8)
+    pos_ids = torch.tensor([10, 20, 30, 10, 50, 100], dtype=torch.long)
+
+    loss_fn = SampledSoftmaxLoss(temperature=0.1, use_logq=False)
+    loss_ref, diag_ref = loss_fn(
+        u_emb, pos_emb, neg_emb, pos_ids, neg_ids,
+        user_ids=batch_users, user_positives=user_positives,
+    )
+    loss_fast, diag_fast = loss_fn(
+        u_emb, pos_emb, neg_emb, pos_ids, neg_ids,
+        user_ids=batch_users, known_positive_lookup=lookup,
+    )
+    assert torch.allclose(loss_ref, loss_fast, atol=1e-6)
+    assert abs(diag_ref["masked_negatives_ratio"] - diag_fast["masked_negatives_ratio"]) < 1e-6

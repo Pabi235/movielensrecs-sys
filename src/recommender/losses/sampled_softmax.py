@@ -1,6 +1,6 @@
 """Sampled Softmax loss over explicit negative candidates with sampling-aware Log-Q correction."""
 
-from typing import Dict, Optional, Set, Tuple
+from typing import Any, Dict, Optional, Set, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -39,6 +39,7 @@ class SampledSoftmaxLoss(nn.Module):
         neg_item_probs: Optional[torch.Tensor] = None,
         user_ids: Optional[torch.Tensor] = None,
         user_positives: Optional[Dict[int, Set[int]]] = None,
+        known_positive_lookup: Optional[Any] = None,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         """
         Args:
@@ -63,15 +64,26 @@ class SampledSoftmaxLoss(nn.Module):
 
         # Mask accidental false negatives among sampled candidates
         invalid_neg_mask = neg_item_ids == pos_item_ids.unsqueeze(1)
-        if user_ids is not None and user_positives is not None:
+        if user_ids is not None and known_positive_lookup is not None:
+            invalid_neg_mask = invalid_neg_mask | known_positive_lookup.build_sampled_mask(
+                user_ids, neg_item_ids, device=neg_item_ids.device
+            )
+        elif user_ids is not None and user_positives is not None:
             u_list = user_ids.detach().cpu().tolist()
             n_list = neg_item_ids.detach().cpu().tolist()
+            rows_m, cols_m = [], []
             for r, u in enumerate(u_list):
                 pos_set = user_positives.get(int(u))
                 if pos_set:
                     for c, nid in enumerate(n_list[r]):
                         if int(nid) in pos_set:
-                            invalid_neg_mask[r, c] = True
+                            rows_m.append(r)
+                            cols_m.append(c)
+            if rows_m:
+                invalid_neg_mask[
+                    torch.tensor(rows_m, dtype=torch.long, device=invalid_neg_mask.device),
+                    torch.tensor(cols_m, dtype=torch.long, device=invalid_neg_mask.device),
+                ] = True
 
         mask_fill_val = torch.finfo(neg_logits.dtype).min
         raw_neg_logits = neg_logits.masked_fill(invalid_neg_mask, mask_fill_val)

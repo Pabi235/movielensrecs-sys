@@ -37,7 +37,7 @@ training:
   learning_rate: 0.001
   weight_decay: 0.00001
   max_grad_norm: 5.0
-  batch_size: 1024
+  batch_size: 4096
   epochs: 20
   num_workers: 2
   early_stopping_patience: 5
