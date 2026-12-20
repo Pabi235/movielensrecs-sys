@@ -124,15 +124,19 @@ class FeatureEnrichedRetrievalModel(nn.Module):
     ) -> torch.Tensor:
         u_emb = self.user_embedding(user_indices)
         hist_ids = self.user_history_padded[user_indices]  # [B, H]
-        valid_mask = hist_ids != self.padding_idx
         if target_movie_indices is not None:
             # Exclude the current target movie from history aggregation to prevent label leakage
-            valid_mask = valid_mask & (hist_ids != target_movie_indices.unsqueeze(1))
+            hist_ids = hist_ids.masked_fill(
+                hist_ids == target_movie_indices.unsqueeze(1), self.padding_idx
+            )
 
-        hist_embs = self.movie_embedding(hist_ids)  # [B, H, D]
-        masked_embs = hist_embs * valid_mask.unsqueeze(-1).float()
-        lengths = valid_mask.sum(dim=1, keepdim=True).clamp_min(1).float()
-        hist_pooled = masked_embs.sum(dim=1) / lengths
+        # Fused mean-pooled lookup avoids materializing a [B, H, D] intermediate tensor
+        hist_pooled = F.embedding_bag(
+            hist_ids,
+            self.movie_embedding.weight,
+            mode="mean",
+            padding_idx=self.padding_idx,
+        )
 
         return self.user_mlp(torch.cat([u_emb, hist_pooled], dim=-1))
 

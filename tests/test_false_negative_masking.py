@@ -97,6 +97,17 @@ def test_target_interaction_excluded_from_user_history_feature():
     )
     assert not torch.allclose(u_when_predicting_movie_3, u_when_predicting_movie_4)
 
+    # All-padded row (target masked out the only history entry) must match empty-history user
+    with torch.no_grad():
+        model.user_embedding.weight[1].copy_(model.user_embedding.weight[0])
+    u_empty_history = model.encode_user(torch.tensor([1]), target_movie_indices=None)
+    assert torch.allclose(u_when_predicting_movie_3, u_empty_history, atol=1e-6)
+
+    # Backward through F.embedding_bag must keep padding_idx gradient strictly zero
+    loss = u_when_predicting_movie_4.sum()
+    loss.backward()
+    assert torch.all(model.movie_embedding.weight.grad[model.padding_idx] == 0.0)
+
 
 def test_model_settings_match_instantiated_architecture():
     """Invariant: RetrievalModel must wire embedding_dim, hidden_dim, and output_dim (Fix B6)."""
