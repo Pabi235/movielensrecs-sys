@@ -18,6 +18,7 @@ from recommender.data.sampling import (
 )
 from recommender.evaluation.retrieval import evaluate_full_catalog
 from recommender.losses.contrastive import InBatchRetrievalLoss, MultiPositiveInBatchLoss
+from recommender.losses.mixed_negative import MixedNegativeRetrievalLoss
 from recommender.losses.sampled_softmax import SampledSoftmaxLoss
 from recommender.models.two_tower import build_model_from_config
 
@@ -106,6 +107,10 @@ class ModelTrainer:
         candidate_item_ids: torch.Tensor,
         negative_sampler: Optional[NegativeSampler] = None,
         known_positive_lookup: Optional[KnownPositiveLookup] = None,
+        eval_seen_items: Optional[Dict[int, Set[int]]] = None,
+        user_disliked_padded: Optional[torch.Tensor] = None,
+        user_disliked_counts: Optional[torch.Tensor] = None,
+        empirical_item_probs: Optional[torch.Tensor] = None,
     ):
         self.model = model
         self.train_loader = train_loader
@@ -113,6 +118,9 @@ class ModelTrainer:
         self.config = config
         self.device = device
         self.train_user_positives = train_user_positives
+        self.eval_seen_items = (
+            eval_seen_items if eval_seen_items is not None else train_user_positives
+        )
         self.val_ground_truth = val_ground_truth
         self.candidate_item_ids = candidate_item_ids
         self.negative_sampler = negative_sampler
@@ -125,11 +133,50 @@ class ModelTrainer:
             sorted(val_ground_truth.keys()), dtype=torch.long
         )
 
-        self.optimizer = torch.optim.AdamW(
-            self.model.parameters(),
-            lr=config.get("learning_rate", 0.001),
-            weight_decay=config.get("weight_decay", 1e-5),
-        )
+        # Tier 2 #2B: Optional per-user watched-but-disliked hard negatives
+        self.num_hard_negatives = int(config.get("num_hard_negatives", 0))
+        self.hard_neg_weight = float(config.get("hard_neg_weight", 1.0))
+        if (
+            user_disliked_padded is not None
+            and user_disliked_counts is not None
+            and self.num_hard_negatives > 0
+            and self.hard_neg_weight > 0.0
+        ):
+            self.user_disliked_padded: Optional[torch.Tensor] = user_disliked_padded.to(
+                device=device, dtype=torch.long
+            )
+            self.user_disliked_counts: Optional[torch.Tensor] = user_disliked_counts.to(
+                device=device, dtype=torch.long
+            )
+        else:
+            self.user_disliked_padded = None
+            self.user_disliked_counts = None
+
+        # Empirical item probabilities Q_batch(i) for Mixed Negative Sampling
+        if empirical_item_probs is not None:
+            emp = empirical_item_probs.detach().clone().to(device=device, dtype=torch.float32)
+            self.empirical_item_probs: Optional[torch.Tensor] = emp / emp.sum().clamp_min(1e-12)
+        else:
+            self.empirical_item_probs = None
+
+        # Tier 2 #7: Optional inverse-power user loss weights (1 / count^alpha)
+        user_weight_alpha = float(config.get("user_weight_alpha", 0.0))
+        if user_weight_alpha > 0.0:
+            max_u = max(
+                max(train_user_positives.keys(), default=0),
+                max(val_ground_truth.keys(), default=0),
+            )
+            counts = torch.ones(max_u + 1, dtype=torch.float32)
+            for u_idx, items in train_user_positives.items():
+                counts[int(u_idx)] = float(max(len(items), 1))
+            raw_w = counts.pow(-user_weight_alpha)
+            mean_w = (raw_w * counts).sum() / counts.sum().clamp_min(1.0)
+            self.user_loss_weights: Optional[torch.Tensor] = (raw_w / mean_w).to(device)
+        else:
+            self.user_loss_weights = None
+
+        # Tier 2 #13 (revised): Optional separate AdamW param group with zero WD on embeddings & biases
+        self.optimizer = self._build_optimizer(config)
         self.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
             self.optimizer, T_max=max(config.get("epochs", 10), 1), eta_min=1e-6
         )
@@ -145,6 +192,24 @@ class ModelTrainer:
                 use_logq=config.get("use_logq", True),
                 normalize_embeddings=normalize_in_loss,
             )
+        elif loss_type == "mixed_negative_sampling":
+            self.loss_fn = MixedNegativeRetrievalLoss(
+                temperature=config.get("temperature", 0.10),
+                use_logq=config.get("use_logq", True),
+                mask_duplicates=config.get("mask_duplicates", True),
+                mask_known_positives=config.get("mask_known_positives", True),
+                normalize_embeddings=normalize_in_loss,
+            )
+            if self.empirical_item_probs is None:
+                # Fallback: compute empirical Q_batch(i) directly from train_user_positives
+                num_items = int(candidate_item_ids.max().item()) + 1
+                item_counts = torch.zeros(num_items, dtype=torch.float32)
+                for items in train_user_positives.values():
+                    for mid in items:
+                        if 0 <= mid < num_items:
+                            item_counts[mid] += 1.0
+                item_counts = item_counts.clamp_min(1.0)
+                self.empirical_item_probs = (item_counts / item_counts.sum()).to(device)
         elif loss_type == "multi_positive":
             self.loss_fn = MultiPositiveInBatchLoss(
                 temperature=config.get("temperature", 0.10),
@@ -165,13 +230,139 @@ class ModelTrainer:
         self.best_metric: float = -1.0
         self.best_state_dict: Optional[Dict] = None
 
+    def _build_optimizer(self, config: Dict) -> torch.optim.Optimizer:
+        lr = float(config.get("learning_rate", 0.001))
+        weight_decay = float(config.get("weight_decay", 1e-5))
+        use_separate = bool(config.get("separate_embedding_optimizer_group", False)) or (
+            "embedding_weight_decay" in config
+        )
+        if not use_separate:
+            return torch.optim.AdamW(
+                self.model.parameters(), lr=lr, weight_decay=weight_decay
+            )
+
+        emb_lr = float(config.get("embedding_lr", lr))
+        emb_wd = float(config.get("embedding_weight_decay", 0.0))
+
+        emb_param_ids: Set[int] = set()
+        for mod in self.model.modules():
+            if isinstance(mod, nn.Embedding):
+                for p in mod.parameters(recurse=False):
+                    emb_param_ids.add(id(p))
+
+        emb_params: List[nn.Parameter] = []
+        no_decay_params: List[nn.Parameter] = []
+        decay_params: List[nn.Parameter] = []
+
+        for name, param in self.model.named_parameters():
+            if not param.requires_grad:
+                continue
+            if id(param) in emb_param_ids or name == "item_bias":
+                emb_params.append(param)
+            elif param.ndim <= 1 or name.endswith(".bias"):
+                no_decay_params.append(param)
+            else:
+                decay_params.append(param)
+
+        param_groups = []
+        if emb_params:
+            param_groups.append({"params": emb_params, "lr": emb_lr, "weight_decay": emb_wd})
+        if no_decay_params:
+            param_groups.append({"params": no_decay_params, "lr": lr, "weight_decay": 0.0})
+        if decay_params:
+            param_groups.append({"params": decay_params, "lr": lr, "weight_decay": weight_decay})
+
+        return torch.optim.AdamW(param_groups)
+
+    def _encode_pair(
+        self,
+        user_indices: torch.Tensor,
+        movie_indices: torch.Tensor,
+        history_positions: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if (
+            history_positions is not None
+            and getattr(self.model, "causal_history_items", None) is not None
+        ):
+            return self.model(user_indices, movie_indices, history_positions=history_positions)
+        return self.model(user_indices, movie_indices)
+
+    def _encode_movies(self, movie_indices: torch.Tensor) -> torch.Tensor:
+        if hasattr(self.model, "encode_movie"):
+            return self.model.encode_movie(movie_indices)
+        if hasattr(self.model, "movie_tower"):
+            return self.model.movie_tower(movie_indices)
+        return self.model.movie_embedding(movie_indices)
+
+    def _get_item_biases(self, movie_indices: torch.Tensor) -> Optional[torch.Tensor]:
+        if getattr(self.model, "use_item_bias", False) and hasattr(self.model, "get_item_bias"):
+            return self.model.get_item_bias(movie_indices)
+        return None
+
+    def _sample_hard_negatives(
+        self,
+        user_indices: torch.Tensor,
+        movie_indices: torch.Tensor,
+    ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
+        """
+        Vectorized sampling of up to `num_hard_negatives` unique disliked items per user.
+        Returns `(hard_neg_embeddings [B, K, D], hard_neg_mask [B, K], hard_neg_biases [B, K])`.
+        """
+        if (
+            self.user_disliked_padded is None
+            or self.user_disliked_counts is None
+            or self.num_hard_negatives <= 0
+            or self.hard_neg_weight <= 0.0
+        ):
+            return None, None, None
+
+        batch_size = user_indices.size(0)
+        k_hard = self.num_hard_negatives
+        counts = self.user_disliked_counts[user_indices]  # [B]
+        safe_counts = counts.clamp_min(1)
+
+        # Cyclic random offset guarantees zero duplicate hard negatives per row
+        offsets = (torch.rand((batch_size, 1), device=self.device) * safe_counts.unsqueeze(1)).long()
+        k_arange = torch.arange(k_hard, device=self.device).unsqueeze(0)
+        slots = (offsets + k_arange) % safe_counts.unsqueeze(1)
+        hard_ids = self.user_disliked_padded[user_indices.unsqueeze(1), slots]  # [B, K]
+        invalid = (k_arange >= counts.unsqueeze(1)) | (hard_ids < 0) | (
+            hard_ids == movie_indices.unsqueeze(1)
+        )
+
+        if invalid.all():
+            return None, None, None
+
+        safe_ids = hard_ids.masked_fill(invalid, 0)
+        unique_ids, inv_idx = torch.unique(safe_ids, return_inverse=True)
+        unique_embeds = self._encode_movies(unique_ids)
+        hard_embeds = unique_embeds[inv_idx]
+
+        hard_biases = None
+        unique_biases = self._get_item_biases(unique_ids)
+        if unique_biases is not None:
+            hard_biases = unique_biases[inv_idx]
+
+        return hard_embeds, invalid, hard_biases
+
     def _step_batch(
-        self, batch: Dict[str, torch.Tensor]
+        self, batch: Dict[str, torch.Tensor], is_training: bool = True
     ) -> Tuple[torch.Tensor, Dict[str, float], int]:
         user_indices = batch["userId"].to(self.device)
         movie_indices = batch["movieId"].to(self.device)
         movie_probs = batch["movie_prob"].to(self.device)
+        hist_pos = batch.get("hist_pos")
+        if hist_pos is not None and is_training:
+            hist_pos = hist_pos.to(self.device)
+        else:
+            hist_pos = None
         batch_size = user_indices.size(0)
+
+        sample_weights = (
+            self.user_loss_weights[user_indices]
+            if (is_training and self.user_loss_weights is not None)
+            else None
+        )
 
         if self.loss_type == "sampled_softmax":
             if self.negative_sampler is None:
@@ -183,16 +374,11 @@ class ModelTrainer:
                 device=self.device,
             )
             pos_probs = self.negative_sampler.get_item_probs(movie_indices)
-            user_embeds, pos_embeds = self.model(user_indices, movie_indices)
+            user_embeds, pos_embeds = self._encode_pair(user_indices, movie_indices, hist_pos)
             # Deduplicate sampled negative IDs before encoding (avoids redundant MLP work
             # when B*M >> catalog size, while preserving exact gradients via gather).
             unique_neg_ids, inv_idx = torch.unique(neg_ids, return_inverse=True)
-            if hasattr(self.model, "encode_movie"):
-                unique_neg_embeds = self.model.encode_movie(unique_neg_ids)
-            elif hasattr(self.model, "movie_tower"):
-                unique_neg_embeds = self.model.movie_tower(unique_neg_ids)
-            else:
-                unique_neg_embeds = self.model.movie_embedding(unique_neg_ids)
+            unique_neg_embeds = self._encode_movies(unique_neg_ids)
 
             pre_norm = bool(getattr(self.loss_fn, "normalize_embeddings", False))
             if pre_norm:
@@ -200,6 +386,10 @@ class ModelTrainer:
                 pos_embeds = nn.functional.normalize(pos_embeds, dim=-1)
                 unique_neg_embeds = nn.functional.normalize(unique_neg_embeds, dim=-1)
             neg_embeds = unique_neg_embeds[inv_idx]
+
+            pos_biases = self._get_item_biases(movie_indices)
+            unique_neg_biases = self._get_item_biases(unique_neg_ids)
+            neg_biases = unique_neg_biases[inv_idx] if unique_neg_biases is not None else None
 
             loss, diagnostics = self.loss_fn(
                 user_embeddings=user_embeds,
@@ -213,6 +403,76 @@ class ModelTrainer:
                 user_positives=self.train_user_positives,
                 known_positive_lookup=self.known_positive_lookup,
                 pre_normalized=pre_norm,
+                pos_item_biases=pos_biases,
+                neg_item_biases=neg_biases,
+                sample_weights=sample_weights,
+            )
+            return loss, diagnostics, batch_size
+
+        if self.loss_type == "mixed_negative_sampling":
+            if self.negative_sampler is None:
+                raise ValueError(
+                    "negative_sampler is required when loss_type == 'mixed_negative_sampling'"
+                )
+            num_exp = int(self.config.get("num_explicit_negatives", 1024))
+            exp_neg_ids_2d, exp_neg_exp_probs_2d = self.negative_sampler.sample(
+                batch_size=1, num_negatives=num_exp, device=self.device
+            )
+            exp_neg_ids = exp_neg_ids_2d.squeeze(0)
+            exp_neg_exp_probs = exp_neg_exp_probs_2d.squeeze(0)
+            batch_exp_probs = self.negative_sampler.get_item_probs(movie_indices)
+            batch_emp_probs = self.empirical_item_probs[movie_indices]
+            exp_neg_emp_probs = self.empirical_item_probs[exp_neg_ids]
+
+            known_pos_mask = None
+            exp_known_pos_mask = None
+            if self.config.get("mask_known_positives", True):
+                known_pos_mask = build_known_positive_mask(
+                    user_indices,
+                    movie_indices,
+                    self.train_user_positives,
+                    self.device,
+                    lookup=self.known_positive_lookup,
+                )
+                exp_known_pos_mask = build_known_positive_mask(
+                    user_indices,
+                    exp_neg_ids,
+                    self.train_user_positives,
+                    self.device,
+                    lookup=self.known_positive_lookup,
+                )
+
+            user_embeds, movie_embeds = self._encode_pair(user_indices, movie_indices, hist_pos)
+            exp_neg_embeds = self._encode_movies(exp_neg_ids)
+
+            batch_biases = self._get_item_biases(movie_indices)
+            exp_biases = self._get_item_biases(exp_neg_ids)
+
+            hard_embeds, hard_mask, hard_biases = (
+                self._sample_hard_negatives(user_indices, movie_indices)
+                if is_training
+                else (None, None, None)
+            )
+
+            loss, diagnostics = self.loss_fn(
+                user_embeddings=user_embeds,
+                batch_item_embeddings=movie_embeds,
+                batch_item_ids=movie_indices,
+                exp_neg_embeddings=exp_neg_embeds,
+                exp_neg_ids=exp_neg_ids,
+                batch_item_emp_probs=batch_emp_probs,
+                batch_item_exp_probs=batch_exp_probs,
+                exp_neg_emp_probs=exp_neg_emp_probs,
+                exp_neg_exp_probs=exp_neg_exp_probs,
+                known_positive_mask=known_pos_mask,
+                exp_known_positive_mask=exp_known_pos_mask,
+                batch_item_biases=batch_biases,
+                exp_neg_biases=exp_biases,
+                sample_weights=sample_weights,
+                hard_neg_embeddings=hard_embeds,
+                hard_neg_mask=hard_mask,
+                hard_neg_biases=hard_biases,
+                hard_neg_weight=self.hard_neg_weight,
             )
             return loss, diagnostics, batch_size
 
@@ -226,13 +486,35 @@ class ModelTrainer:
                 lookup=self.known_positive_lookup,
             )
 
-        user_embeds, movie_embeds = self.model(user_indices, movie_indices)
+        user_embeds, movie_embeds = self._encode_pair(user_indices, movie_indices, hist_pos)
+        if self.loss_type == "multi_positive":
+            loss, diagnostics = self.loss_fn(
+                user_embeddings=user_embeds,
+                item_embeddings=movie_embeds,
+                item_ids=movie_indices,
+                item_probs=movie_probs,
+                known_positive_mask=known_pos_mask,
+            )
+            return loss, diagnostics, batch_size
+
+        item_biases = self._get_item_biases(movie_indices)
+        hard_embeds, hard_mask, hard_biases = (
+            self._sample_hard_negatives(user_indices, movie_indices)
+            if is_training
+            else (None, None, None)
+        )
         loss, diagnostics = self.loss_fn(
             user_embeddings=user_embeds,
             item_embeddings=movie_embeds,
             item_ids=movie_indices,
             item_probs=movie_probs,
             known_positive_mask=known_pos_mask,
+            item_biases=item_biases,
+            sample_weights=sample_weights,
+            hard_neg_embeddings=hard_embeds,
+            hard_neg_mask=hard_mask,
+            hard_neg_biases=hard_biases,
+            hard_neg_weight=self.hard_neg_weight,
         )
         return loss, diagnostics, batch_size
 
@@ -240,9 +522,10 @@ class ModelTrainer:
         """
         Fast vectorized batch iterator for MovieLensDataset (avoids millions of per-row
         Python __getitem__ calls), falling back to standard DataLoader iteration otherwise.
+        Honors `config['batch_size']` overrides over the shared DataLoader batch size.
         """
         dataset = loader.dataset
-        batch_size = loader.batch_size or self.config.get("batch_size", 1024)
+        batch_size = int(self.config.get("batch_size") or loader.batch_size or 1024)
         if isinstance(dataset, MovieLensDataset):
             n = len(dataset)
             indices = torch.randperm(n) if shuffle else torch.arange(n, dtype=torch.long)
@@ -318,6 +601,8 @@ class ModelTrainer:
 
     @torch.inference_mode()
     def _evaluate_validation_loss(self) -> Dict[str, float]:
+        if self.val_loader is None or len(self.val_loader.dataset) == 0:
+            return {"val_loss": float("nan"), "val_raw_loss": float("nan")}
         self.model.eval()
         total_samples = 0
         weighted_corrected_loss = 0.0
@@ -325,7 +610,7 @@ class ModelTrainer:
 
         batch_iter, _ = self._iter_batches(self.val_loader, shuffle=False)
         for batch in batch_iter:
-            _, diag, b_size = self._step_batch(batch)
+            _, diag, b_size = self._step_batch(batch, is_training=False)
             total_samples += b_size
             weighted_corrected_loss += diag["corrected_loss"] * b_size
             weighted_raw_loss += diag["raw_loss"] * b_size
@@ -389,13 +674,16 @@ class ModelTrainer:
                     "lr": self.optimizer.param_groups[0]["lr"],
                 }
 
-                if (epoch + 1) % self.config.get("eval_every_n_epochs", 1) == 0:
+                if (
+                    len(self.val_user_ids) > 0
+                    and (epoch + 1) % self.config.get("eval_every_n_epochs", 1) == 0
+                ):
                     catalog_metrics = evaluate_full_catalog(
                         model=self.model,
                         user_ids=self.val_user_ids,
                         candidate_item_ids=self.candidate_item_ids,
                         ground_truth=self.val_ground_truth,
-                        seen_items=self.train_user_positives,
+                        seen_items=self.eval_seen_items,
                         ks=eval_ks,
                         batch_size=self.config.get("eval_user_batch_size", 512),
                         device=str(self.device),
@@ -446,6 +734,8 @@ class ModelTrainer:
             if self.best_state_dict is not None:
                 self.model.load_state_dict(self.best_state_dict)
                 print(f"Restored best model checkpoint ({primary_metric} = {self.best_metric:.4f}).")
+            else:
+                torch.save(self.model.state_dict(), best_ckpt_path)
 
             if use_wandb:
                 wandb.run.summary[f"best_{primary_metric}"] = self.best_metric
@@ -459,6 +749,13 @@ class ModelTrainer:
                 wandb.finish()
 
         return self.history
+
+
+_UNSUPPORTED_STATIC_OVERRIDE_KEYS = frozenset({
+    "max_history_len",
+    "smoothing_alpha",
+    "sampling_smoothing_alpha",
+})
 
 
 def run_ablation_experiments(
@@ -477,16 +774,34 @@ def run_ablation_experiments(
     user_history_padded: Optional[torch.Tensor] = None,
     negative_sampler: Optional[NegativeSampler] = None,
     epochs_per_run: int = 5,
+    causal_history_items: Optional[torch.Tensor] = None,
+    causal_user_offsets: Optional[torch.Tensor] = None,
+    eval_seen_items: Optional[Dict[int, Set[int]]] = None,
+    user_disliked_padded: Optional[torch.Tensor] = None,
+    user_disliked_counts: Optional[torch.Tensor] = None,
+    empirical_item_probs: Optional[torch.Tensor] = None,
 ) -> pl.DataFrame:
     """
-    Runs controlled single-variable ablations (Review Section C2 & Section E)
+    Runs controlled ablations / sweeps (Review Section C2, E & Tier 1 #1 fix)
     using identical seeds, splits, and full-catalog evaluation metrics.
+    Honors `batch_size` and sampler overrides per run, and raises ValueError
+    on override keys that would otherwise be silently ignored.
     """
     rows = []
     base_artifacts = Path(base_config.get("artifacts_dir", "./artifacts"))
     default_group = base_config.get("wandb_group") or base_config.get("experiment_name") or "ablations"
     shared_lookup = KnownPositiveLookup(train_user_positives, device=device)
+    seen_for_eval = eval_seen_items if eval_seen_items is not None else train_user_positives
+
     for exp_name, overrides in ablation_configs.items():
+        # Guard against silent no-op overrides (Tier 1 #1)
+        bad_keys = sorted(set(overrides.keys()) & _UNSUPPORTED_STATIC_OVERRIDE_KEYS)
+        if bad_keys:
+            raise ValueError(
+                f"Ablation '{exp_name}' overrides {bad_keys}, which require rebuilding "
+                f"datasets/history outside run_ablation_experiments and would otherwise be silently ignored."
+            )
+
         print(f"\n{'=' * 70}\nRunning Ablation: {exp_name}\n{'=' * 70}")
         exp_cfg = {
             **base_config,
@@ -496,6 +811,29 @@ def run_ablation_experiments(
             "epochs": epochs_per_run,
             **overrides,
         }
+
+        # Rebuild per-run NegativeSampler whenever sampler overrides are specified
+        sampler_override_keys = {"sampler_strategy", "sampler_smoothing_alpha", "uniform_mix_ratio"}
+        if set(overrides.keys()) & sampler_override_keys:
+            s_strategy = exp_cfg.get("sampler_strategy", "uniform")
+            s_alpha = float(exp_cfg.get("sampler_smoothing_alpha", 0.75))
+            s_mix = float(exp_cfg.get("uniform_mix_ratio", 0.25))
+            if s_strategy != "uniform" and empirical_item_probs is None:
+                raise ValueError(
+                    f"Ablation '{exp_name}' overrides sampler_strategy='{s_strategy}', "
+                    f"which requires passing `empirical_item_probs` to run_ablation_experiments."
+                )
+            run_sampler: Optional[NegativeSampler] = NegativeSampler(
+                num_items=num_movies,
+                empirical_probs=empirical_item_probs,
+                strategy=s_strategy,
+                smoothing_alpha=s_alpha,
+                uniform_mix_ratio=s_mix,
+            )
+            exp_cfg["strategy"] = s_strategy
+        else:
+            run_sampler = negative_sampler
+
         set_seed(exp_cfg.get("seed", 42))
 
         exp_model = build_model_from_config(
@@ -506,6 +844,8 @@ def run_ablation_experiments(
             movie_genre_features=movie_genre_features,
             movie_year_features=movie_year_features,
             user_history_padded=user_history_padded,
+            causal_history_items=causal_history_items,
+            causal_user_offsets=causal_user_offsets,
         )
         exp_trainer = ModelTrainer(
             model=exp_model,
@@ -516,17 +856,30 @@ def run_ablation_experiments(
             train_user_positives=train_user_positives,
             val_ground_truth=val_ground_truth,
             candidate_item_ids=candidate_item_ids,
-            negative_sampler=negative_sampler,
+            negative_sampler=run_sampler,
             known_positive_lookup=shared_lookup,
+            eval_seen_items=seen_for_eval,
+            user_disliked_padded=user_disliked_padded,
+            user_disliked_counts=user_disliked_counts,
+            empirical_item_probs=empirical_item_probs,
         )
-        exp_trainer.train()
+        history = exp_trainer.train()
+
+        # Identify best epoch for downstream train+val retraining
+        primary_metric = exp_cfg.get("primary_metric", "NDCG@20")
+        best_epoch = len(history)
+        best_score = -1.0
+        for rec in history:
+            if primary_metric in rec and rec[primary_metric] > best_score:
+                best_score = rec[primary_metric]
+                best_epoch = int(rec["epoch"])
 
         val_metrics = evaluate_full_catalog(
             model=exp_model,
             user_ids=exp_trainer.val_user_ids,
             candidate_item_ids=candidate_item_ids,
             ground_truth=val_ground_truth,
-            seen_items=train_user_positives,
+            seen_items=seen_for_eval,
             ks=[10, 20, 50],
             batch_size=exp_cfg.get("eval_user_batch_size", 512),
             device=str(device),
@@ -538,6 +891,8 @@ def run_ablation_experiments(
             "mask_duplicates": exp_cfg.get("mask_duplicates", True),
             "mask_known_positives": exp_cfg.get("mask_known_positives", True),
             "use_logq": exp_cfg.get("use_logq", True),
+            "batch_size": int(exp_cfg.get("batch_size", train_loader.batch_size or 1024)),
+            "best_epoch": best_epoch,
             "Val_Recall@10": val_metrics["Recall@10"],
             "Val_Recall@20": val_metrics["Recall@20"],
             "Val_NDCG@20": val_metrics["NDCG@20"],

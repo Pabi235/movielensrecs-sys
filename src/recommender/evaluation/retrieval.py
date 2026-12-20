@@ -1,7 +1,7 @@
 """Full-catalog exact retrieval evaluator and segmented error analysis (Review Sections C3 & G)."""
 
 import math
-from typing import Dict, List, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 import polars as pl
 import torch
 import torch.nn as nn
@@ -52,6 +52,15 @@ def evaluate_full_catalog(
         item_embeddings_list.append(movie_embeddings)
     item_embeddings = torch.cat(item_embeddings_list, dim=0)
 
+    # Optional learned item bias (Tier 1 #6): score as (cos / tau) + b_i
+    item_biases: Optional[torch.Tensor] = None
+    score_temperature = 1.0
+    if getattr(model, "use_item_bias", False) and hasattr(model, "get_item_bias"):
+        bias_tensor = model.get_item_bias(candidate_item_ids)
+        if bias_tensor is not None:
+            item_biases = bias_tensor.to(device=dev, dtype=item_embeddings.dtype)
+            score_temperature = float(getattr(model, "score_temperature", 1.0))
+
     item_to_col = {
         int(item_id): idx
         for idx, item_id in enumerate(candidate_item_ids.cpu().tolist())
@@ -70,7 +79,10 @@ def evaluate_full_catalog(
         else:
             user_embeddings = F.normalize(model.user_tower(user_batch), dim=-1)
 
-        scores = user_embeddings @ item_embeddings.T
+        if item_biases is not None:
+            scores = (user_embeddings @ item_embeddings.T) / score_temperature + item_biases.unsqueeze(0)
+        else:
+            scores = user_embeddings @ item_embeddings.T
         batch_user_ids = user_batch.cpu().tolist()
 
         # Exclude historical interactions per user using a single vectorized GPU index write

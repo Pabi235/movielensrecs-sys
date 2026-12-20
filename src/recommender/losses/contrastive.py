@@ -54,6 +54,12 @@ class InBatchRetrievalLoss(nn.Module):
         item_ids: torch.Tensor,
         item_probs: Optional[torch.Tensor] = None,
         known_positive_mask: Optional[torch.Tensor] = None,
+        item_biases: Optional[torch.Tensor] = None,
+        sample_weights: Optional[torch.Tensor] = None,
+        hard_neg_embeddings: Optional[torch.Tensor] = None,
+        hard_neg_mask: Optional[torch.Tensor] = None,
+        hard_neg_biases: Optional[torch.Tensor] = None,
+        hard_neg_weight: float = 1.0,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         batch_size = user_embeddings.shape[0]
         if item_embeddings.shape[0] != batch_size:
@@ -64,6 +70,10 @@ class InBatchRetrievalLoss(nn.Module):
             item_embeddings = F.normalize(item_embeddings, dim=-1)
 
         raw_logits = (user_embeddings @ item_embeddings.T) / self.temperature
+        if item_biases is not None:
+            raw_logits = raw_logits + item_biases.to(
+                device=raw_logits.device, dtype=raw_logits.dtype
+            ).unsqueeze(0)
 
         diagonal = torch.eye(batch_size, device=raw_logits.device, dtype=torch.bool)
         invalid_negatives = torch.zeros_like(diagonal)
@@ -96,11 +106,43 @@ class InBatchRetrievalLoss(nn.Module):
         else:
             masked_corrected_logits = masked_raw_logits
 
+        # Optional per-user explicit hard negatives (e.g. watched-but-disliked <= 2.5)
+        if hard_neg_embeddings is not None and hard_neg_weight > 0.0:
+            if self.normalize_embeddings:
+                hard_neg_embeddings = F.normalize(hard_neg_embeddings, dim=-1)
+            hard_logits = torch.bmm(
+                hard_neg_embeddings, user_embeddings.unsqueeze(-1)
+            ).squeeze(-1) / self.temperature
+            if hard_neg_biases is not None:
+                hard_logits = hard_logits + hard_neg_biases.to(
+                    device=hard_logits.device, dtype=hard_logits.dtype
+                )
+            if hard_neg_weight != 1.0:
+                hard_logits = hard_logits + torch.log(
+                    torch.tensor(hard_neg_weight, device=hard_logits.device, dtype=hard_logits.dtype)
+                )
+            if hard_neg_mask is not None:
+                hard_logits = hard_logits.masked_fill(
+                    hard_neg_mask.to(device=hard_logits.device, dtype=torch.bool),
+                    mask_fill_val,
+                )
+            masked_raw_logits = torch.cat([masked_raw_logits, hard_logits], dim=1)
+            masked_corrected_logits = torch.cat([masked_corrected_logits, hard_logits], dim=1)
+
         targets = torch.arange(batch_size, device=raw_logits.device)
-        primary_loss = F.cross_entropy(masked_corrected_logits, targets)
+        if sample_weights is not None:
+            w = sample_weights.to(device=raw_logits.device, dtype=raw_logits.dtype)
+            per_sample_loss = F.cross_entropy(masked_corrected_logits, targets, reduction="none")
+            primary_loss = (per_sample_loss * w).sum() / w.sum().clamp_min(1e-8)
+        else:
+            primary_loss = F.cross_entropy(masked_corrected_logits, targets)
 
         with torch.no_grad():
-            raw_loss = F.cross_entropy(masked_raw_logits, targets)
+            if sample_weights is not None:
+                per_sample_raw = F.cross_entropy(masked_raw_logits, targets, reduction="none")
+                raw_loss = (per_sample_raw * w).sum() / w.sum().clamp_min(1e-8)
+            else:
+                raw_loss = F.cross_entropy(masked_raw_logits, targets)
             off_diag_total = max(batch_size * (batch_size - 1), 1)
             masked_ratio = invalid_negatives.float().sum().item() / off_diag_total
 

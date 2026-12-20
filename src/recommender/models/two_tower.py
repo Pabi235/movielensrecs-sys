@@ -21,12 +21,20 @@ class RetrievalModel(nn.Module):
         hidden_dim: int = 256,
         output_dim: int = 128,
         use_layer_norm: bool = False,
+        use_item_bias: bool = False,
+        score_temperature: float = 0.10,
     ):
         super().__init__()
         self.embedding_dim = embedding_dim
         self.hidden_dim = hidden_dim
         self.output_dim = output_dim
         self.use_layer_norm = use_layer_norm
+        self.use_item_bias = use_item_bias
+        self.score_temperature = float(score_temperature)
+        if use_item_bias:
+            self.item_bias = nn.Parameter(torch.zeros(num_movies))
+        else:
+            self.register_parameter("item_bias", None)
 
         user_layers: List[nn.Module] = [
             nn.Embedding(num_embeddings=num_users, embedding_dim=embedding_dim)
@@ -59,6 +67,11 @@ class RetrievalModel(nn.Module):
     def get_movie_embeddings(self, movie_indices: torch.Tensor) -> torch.Tensor:
         return F.normalize(self.movie_tower(movie_indices), dim=-1)
 
+    def get_item_bias(self, movie_indices: torch.Tensor) -> Optional[torch.Tensor]:
+        if self.item_bias is None:
+            return None
+        return self.item_bias[movie_indices]
+
     def forward(
         self, user_indices: torch.Tensor, movie_indices: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -84,9 +97,19 @@ class FeatureEnrichedRetrievalModel(nn.Module):
         embedding_dim: int = 64,
         hidden_dim: int = 256,
         output_dim: int = 128,
+        use_item_bias: bool = False,
+        score_temperature: float = 0.10,
+        causal_history_items: Optional[torch.Tensor] = None,
+        causal_user_offsets: Optional[torch.Tensor] = None,
+        history_dropout: float = 0.0,
     ):
         super().__init__()
         self.padding_idx = num_movies
+        self.max_history_len = int(user_history_padded.shape[1])
+        self.use_item_bias = use_item_bias
+        self.score_temperature = float(score_temperature)
+        self.history_dropout = float(history_dropout)
+
         self.user_embedding = nn.Embedding(num_users, embedding_dim)
         self.movie_embedding = nn.Embedding(
             num_movies + 1, embedding_dim, padding_idx=self.padding_idx
@@ -96,11 +119,29 @@ class FeatureEnrichedRetrievalModel(nn.Module):
         with torch.no_grad():
             self.movie_embedding.weight[self.padding_idx].fill_(0.0)
 
+        if use_item_bias:
+            self.item_bias = nn.Parameter(torch.zeros(num_movies))
+        else:
+            self.register_parameter("item_bias", None)
+
         self.register_buffer("movie_genre_features", movie_genre_features.float())
         self.register_buffer(
             "movie_year_features", movie_year_features.float().unsqueeze(-1)
         )
         self.register_buffer("user_history_padded", user_history_padded.long())
+        self.register_buffer(
+            "_hist_arange", torch.arange(self.max_history_len, dtype=torch.long), persistent=False
+        )
+        if causal_history_items is not None and causal_user_offsets is not None:
+            self.register_buffer(
+                "causal_history_items", causal_history_items.to(dtype=torch.int32), persistent=False
+            )
+            self.register_buffer(
+                "causal_user_offsets", causal_user_offsets.to(dtype=torch.long), persistent=False
+            )
+        else:
+            self.causal_history_items = None
+            self.causal_user_offsets = None
 
         num_genres = movie_genre_features.shape[1]
         genre_dim = max(embedding_dim // 2, 8)
@@ -117,18 +158,52 @@ class FeatureEnrichedRetrievalModel(nn.Module):
             nn.Linear(hidden_dim, output_dim),
         )
 
+    def update_user_history(self, new_user_history_padded: torch.Tensor) -> None:
+        """Refreshes the inference-time user history buffer (e.g. adding validation items for test eval)."""
+        self.user_history_padded = new_user_history_padded.to(
+            device=self.user_history_padded.device, dtype=torch.long
+        )
+        self.max_history_len = int(self.user_history_padded.shape[1])
+        self._hist_arange = torch.arange(
+            self.max_history_len, device=self.user_history_padded.device, dtype=torch.long
+        )
+
     def encode_user(
         self,
         user_indices: torch.Tensor,
         target_movie_indices: Optional[torch.Tensor] = None,
+        history_positions: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         u_emb = self.user_embedding(user_indices)
-        hist_ids = self.user_history_padded[user_indices]  # [B, H]
+        if (
+            history_positions is not None
+            and self.causal_history_items is not None
+            and self.causal_user_offsets is not None
+            and self.causal_history_items.numel() > 0
+        ):
+            # Strictly causal prefix window: items at positions [max(0, pos - H), pos)
+            h_len = self.max_history_len
+            u_offsets = self.causal_user_offsets[user_indices]
+            pos = history_positions.to(device=user_indices.device, dtype=torch.long)
+            win_start = (pos - h_len).clamp_min(0)
+            rel_idx = win_start.unsqueeze(1) + self._hist_arange.unsqueeze(0)
+            valid = rel_idx < pos.unsqueeze(1)
+            max_flat_idx = self.causal_history_items.size(0) - 1
+            flat_idx = (u_offsets.unsqueeze(1) + rel_idx).clamp(min=0, max=max_flat_idx)
+            hist_ids = self.causal_history_items[flat_idx].long()
+            hist_ids = hist_ids.masked_fill(~valid, self.padding_idx)
+        else:
+            hist_ids = self.user_history_padded[user_indices]  # [B, H]
+
         if target_movie_indices is not None:
             # Exclude the current target movie from history aggregation to prevent label leakage
             hist_ids = hist_ids.masked_fill(
                 hist_ids == target_movie_indices.unsqueeze(1), self.padding_idx
             )
+
+        if self.training and self.history_dropout > 0.0:
+            drop_mask = torch.rand(hist_ids.shape, device=hist_ids.device) < self.history_dropout
+            hist_ids = hist_ids.masked_fill(drop_mask, self.padding_idx)
 
         # Fused mean-pooled lookup avoids materializing a [B, H, D] intermediate tensor
         hist_pooled = F.embedding_bag(
@@ -152,11 +227,23 @@ class FeatureEnrichedRetrievalModel(nn.Module):
     def get_movie_embeddings(self, movie_indices: torch.Tensor) -> torch.Tensor:
         return F.normalize(self.encode_movie(movie_indices), dim=-1)
 
+    def get_item_bias(self, movie_indices: torch.Tensor) -> Optional[torch.Tensor]:
+        if self.item_bias is None:
+            return None
+        return self.item_bias[movie_indices]
+
     def forward(
-        self, user_indices: torch.Tensor, movie_indices: torch.Tensor
+        self,
+        user_indices: torch.Tensor,
+        movie_indices: torch.Tensor,
+        history_positions: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         return (
-            self.encode_user(user_indices, target_movie_indices=movie_indices),
+            self.encode_user(
+                user_indices,
+                target_movie_indices=movie_indices,
+                history_positions=history_positions,
+            ),
             self.encode_movie(movie_indices),
         )
 
@@ -169,11 +256,15 @@ def build_model_from_config(
     movie_genre_features: Optional[torch.Tensor] = None,
     movie_year_features: Optional[torch.Tensor] = None,
     user_history_padded: Optional[torch.Tensor] = None,
+    causal_history_items: Optional[torch.Tensor] = None,
+    causal_user_offsets: Optional[torch.Tensor] = None,
 ) -> nn.Module:
     model_type = config.get("model_type", "mlp_two_tower")
     embedding_dim = config.get("embedding_dim", 64)
     hidden_dim = config.get("hidden_dim", 256)
     output_dim = config.get("output_dim", 128)
+    use_item_bias = bool(config.get("use_item_bias", False))
+    score_temperature = float(config.get("temperature", 0.10))
 
     if model_type == "matrix_factorization":
         model = MatrixFactorizationModel(
@@ -196,6 +287,7 @@ def build_model_from_config(
             or user_history_padded is None
         ):
             raise ValueError("feature_two_tower requires genre, year, and user history tensors.")
+        use_causal = bool(config.get("use_causal_history", False))
         model = FeatureEnrichedRetrievalModel(
             num_users=num_users,
             num_movies=num_movies,
@@ -205,6 +297,11 @@ def build_model_from_config(
             embedding_dim=embedding_dim,
             hidden_dim=hidden_dim,
             output_dim=output_dim,
+            use_item_bias=use_item_bias,
+            score_temperature=score_temperature,
+            causal_history_items=causal_history_items if use_causal else None,
+            causal_user_offsets=causal_user_offsets if use_causal else None,
+            history_dropout=float(config.get("history_dropout", 0.0)),
         )
     else:
         model = RetrievalModel(
@@ -214,5 +311,7 @@ def build_model_from_config(
             hidden_dim=hidden_dim,
             output_dim=output_dim,
             use_layer_norm=config.get("use_layer_norm", False),
+            use_item_bias=use_item_bias,
+            score_temperature=score_temperature,
         )
     return model.to(device)

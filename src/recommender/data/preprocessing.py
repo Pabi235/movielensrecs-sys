@@ -2,7 +2,7 @@
 
 import re
 from pathlib import Path
-from typing import Dict, List, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple, Union
 import numpy as np
 import polars as pl
 import torch
@@ -254,3 +254,243 @@ def extract_movie_metadata_and_user_history(
         f"and user histories (max_len={max_history_len})."
     )
     return movie_genre_features, movie_year_features, user_history_padded, genre_vocab
+
+
+def build_causal_history_index(
+    train_df: pl.DataFrame,
+    user_map: Dict[int, int],
+    movie_map: Dict[int, int],
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    Builds a compact flat chronological history index strictly from `train_df` so
+    that during training, interaction k for user u only pools items watched BEFORE
+    interaction k (eliminating future-item leakage inside user histories).
+
+    Returns:
+        causal_history_items: int32[N_valid] flat mapped movie indices grouped by user
+            in chronological order.
+        causal_user_offsets: int64[num_users] start offset of each user's sequence in
+            `causal_history_items`.
+        train_history_positions: int32[len(train_df)] 0-based chronological position of
+            each row of `train_df` within its user's sequence (aligned 1-to-1 with
+            `train_df` row order).
+    """
+    num_users = len(user_map)
+    n_rows = len(train_df)
+
+    # Map raw IDs to contiguous internal indices via fast Polars join/replace
+    user_df = pl.DataFrame(
+        {"userId": list(user_map.keys()), "_u_idx": list(user_map.values())}
+    )
+    movie_df = pl.DataFrame(
+        {"movieId": list(movie_map.keys()), "_m_idx": list(movie_map.values())}
+    )
+
+    indexed = (
+        train_df.select(["userId", "movieId", "timestamp"])
+        .with_row_index("_orig_row")
+        .join(user_df, on="userId", how="left")
+        .join(movie_df, on="movieId", how="left")
+    )
+
+    # Sort deterministically by internal user index, timestamp, movie index
+    sorted_df = indexed.sort(["_u_idx", "timestamp", "_m_idx", "_orig_row"]).with_columns(
+        pl.int_range(0, pl.len()).over("_u_idx").alias("_hist_pos")
+    )
+
+    causal_history_items = torch.tensor(
+        sorted_df["_m_idx"].to_numpy(), dtype=torch.int32
+    )
+
+    # Compute start offset per internal user index
+    user_counts = (
+        sorted_df.group_by("_u_idx")
+        .len()
+        .sort("_u_idx")
+    )
+    counts_np = np.zeros(num_users, dtype=np.int64)
+    u_ids_np = user_counts["_u_idx"].to_numpy()
+    u_cnt_np = user_counts["len"].to_numpy()
+    counts_np[u_ids_np] = u_cnt_np
+
+    offsets_np = np.zeros(num_users, dtype=np.int64)
+    if num_users > 1:
+        offsets_np[1:] = np.cumsum(counts_np[:-1])
+    causal_user_offsets = torch.from_numpy(offsets_np)
+
+    # Re-align history positions back to train_df's original row order
+    pos_np = np.zeros(n_rows, dtype=np.int32)
+    orig_rows = sorted_df["_orig_row"].to_numpy()
+    hist_pos = sorted_df["_hist_pos"].to_numpy()
+    pos_np[orig_rows] = hist_pos
+    train_history_positions = torch.from_numpy(pos_np)
+
+    print(
+        f"Built causal history index: {len(causal_history_items):,} interactions "
+        f"across {num_users:,} users."
+    )
+    return causal_history_items, causal_user_offsets, train_history_positions
+
+
+def refresh_user_history(
+    interactions_df: pl.DataFrame,
+    user_map: Dict[int, int],
+    movie_map: Dict[int, int],
+    max_history_len: int = 50,
+) -> torch.Tensor:
+    """
+    Builds an updated `[num_users, max_history_len]` padded history tensor from
+    `interactions_df` (e.g. `pl.concat([train_df, val_df])`) so test-time user
+    representations incorporate recent validation interactions.
+    """
+    num_users = len(user_map)
+    padding_idx = len(movie_map)
+    user_history_padded = torch.full(
+        (num_users, max_history_len), padding_idx, dtype=torch.long
+    )
+
+    sorted_df = interactions_df.sort(["userId", "timestamp"])
+    grouped_hist = sorted_df.group_by("userId", maintain_order=True).agg(pl.col("movieId"))
+
+    for uid, mids in zip(grouped_hist["userId"].to_list(), grouped_hist["movieId"].to_list()):
+        if uid not in user_map:
+            continue
+        u_idx = user_map[uid]
+        mapped_mids = [movie_map[m] for m in mids if m in movie_map][-max_history_len:]
+        if mapped_mids:
+            user_history_padded[u_idx, : len(mapped_mids)] = torch.tensor(
+                mapped_mids, dtype=torch.long
+            )
+
+    return user_history_padded
+
+
+def extract_all_rated_and_disliked_items(
+    ratings_path: Union[str, Path],
+    train_df: pl.DataFrame,
+    user_map: Dict[int, int],
+    movie_map: Dict[int, int],
+    val_ground_truth: Dict[int, Set[int]],
+    test_ground_truth: Dict[int, Set[int]],
+    positive_threshold: float = 3.5,
+    dislike_threshold: float = 2.5,
+    max_disliked_per_user: int = 32,
+) -> Tuple[Dict[int, Set[int]], Dict[int, Set[int]], torch.Tensor, torch.Tensor]:
+    """
+    Extracts low-rated / watched-but-disliked interactions from raw ratings so that:
+      1. Evaluation seen-item masks (`all_rated_seen_val`, `all_rated_seen_test`)
+         exclude ALL movies a user already watched (including ratings < 3.5),
+         preventing disliked co-watched movies from occupying Top-K slots.
+      2. Training hard-negative tables (`user_disliked_padded`, `user_disliked_counts`)
+         provide strictly leak-free disliked movies (`rating <= dislike_threshold`
+         rated at or before each user's max training timestamp) for vectorized
+         GPU hard-negative sampling.
+    """
+    ratings_df = pl.read_csv(ratings_path)
+    num_users = len(user_map)
+
+    user_df = pl.DataFrame(
+        {"userId": list(user_map.keys()), "_u_idx": list(user_map.values())}
+    )
+    movie_df = pl.DataFrame(
+        {"movieId": list(movie_map.keys()), "_m_idx": list(movie_map.values())}
+    )
+
+    # Filter to warm-start users & eligible catalog items
+    warm_ratings = (
+        ratings_df.select(["userId", "movieId", "rating", "timestamp"])
+        .join(user_df, on="userId", how="inner")
+        .join(movie_df, on="movieId", how="inner")
+    )
+
+    # 1. All watched-but-non-positive movies (rating < positive_threshold)
+    below_pos = warm_ratings.filter(pl.col("rating") < positive_threshold)
+    grouped_below = below_pos.group_by("_u_idx").agg(pl.col("_m_idx"))
+    disliked_all_by_user: Dict[int, Set[int]] = {
+        int(u): set(int(m) for m in mids)
+        for u, mids in zip(
+            grouped_below["_u_idx"].to_list(), grouped_below["_m_idx"].to_list()
+        )
+    }
+
+    # Build positive train sets for fast union
+    train_indexed = (
+        train_df.select(["userId", "movieId", "timestamp"])
+        .join(user_df, on="userId", how="inner")
+        .join(movie_df, on="movieId", how="inner")
+    )
+    grouped_train_pos = train_indexed.group_by("_u_idx").agg(pl.col("_m_idx"))
+    train_pos_sets: Dict[int, Set[int]] = {
+        int(u): set(int(m) for m in mids)
+        for u, mids in zip(
+            grouped_train_pos["_u_idx"].to_list(), grouped_train_pos["_m_idx"].to_list()
+        )
+    }
+
+    all_rated_seen_val: Dict[int, Set[int]] = {}
+    all_rated_seen_test: Dict[int, Set[int]] = {}
+    for u_idx in range(num_users):
+        pos_train = train_pos_sets.get(u_idx, set())
+        neg_all = disliked_all_by_user.get(u_idx, set())
+        val_gt = val_ground_truth.get(u_idx, set())
+        test_gt = test_ground_truth.get(u_idx, set())
+
+        seen_v = (pos_train | neg_all) - val_gt - test_gt
+        seen_t = (pos_train | val_gt | neg_all) - test_gt
+        if seen_v:
+            all_rated_seen_val[u_idx] = seen_v
+        if seen_t:
+            all_rated_seen_test[u_idx] = seen_t
+
+    # 2. Strictly causal training hard negatives (rating <= dislike_threshold & ts <= user max train ts)
+    max_train_ts = train_indexed.group_by("_u_idx").agg(
+        pl.col("timestamp").max().alias("_max_train_ts")
+    )
+    train_hard_negs = (
+        warm_ratings.filter(pl.col("rating") <= dislike_threshold)
+        .join(max_train_ts, on="_u_idx", how="inner")
+        .filter(pl.col("timestamp") <= pl.col("_max_train_ts"))
+        .sort(["_u_idx", "timestamp"], descending=[False, True])
+        .group_by("_u_idx", maintain_order=True)
+        .agg(pl.col("_m_idx"))
+    )
+
+    user_disliked_padded = torch.full(
+        (num_users, max_disliked_per_user), -1, dtype=torch.long
+    )
+    user_disliked_counts = torch.zeros(num_users, dtype=torch.long)
+
+    for u_idx, mids in zip(
+        train_hard_negs["_u_idx"].to_list(), train_hard_negs["_m_idx"].to_list()
+    ):
+        u_int = int(u_idx)
+        forbidden = (
+            train_pos_sets.get(u_int, set())
+            | val_ground_truth.get(u_int, set())
+            | test_ground_truth.get(u_int, set())
+        )
+        # Deduplicate while keeping most recent disliked movies first
+        cleaned: List[int] = []
+        seen_local: Set[int] = set()
+        for m in mids:
+            m_int = int(m)
+            if m_int not in forbidden and m_int not in seen_local:
+                seen_local.add(m_int)
+                cleaned.append(m_int)
+                if len(cleaned) >= max_disliked_per_user:
+                    break
+        if cleaned:
+            user_disliked_padded[u_int, : len(cleaned)] = torch.tensor(
+                cleaned, dtype=torch.long
+            )
+            user_disliked_counts[u_int] = len(cleaned)
+
+    users_with_hard = int((user_disliked_counts > 0).sum().item())
+    avg_below = (
+        sum(len(s) for s in disliked_all_by_user.values()) / max(num_users, 1)
+    )
+    print(
+        f"Extracted all-rated exclusion masks (avg {avg_below:.1f} ratings < {positive_threshold}/user) "
+        f"and hard negatives <= {dislike_threshold} for {users_with_hard:,}/{num_users:,} users."
+    )
+    return all_rated_seen_val, all_rated_seen_test, user_disliked_padded, user_disliked_counts

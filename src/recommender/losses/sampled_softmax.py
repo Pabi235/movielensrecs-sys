@@ -41,6 +41,9 @@ class SampledSoftmaxLoss(nn.Module):
         user_positives: Optional[Dict[int, Set[int]]] = None,
         known_positive_lookup: Optional[Any] = None,
         pre_normalized: bool = False,
+        pos_item_biases: Optional[torch.Tensor] = None,
+        neg_item_biases: Optional[torch.Tensor] = None,
+        sample_weights: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         """
         Args:
@@ -62,6 +65,14 @@ class SampledSoftmaxLoss(nn.Module):
         neg_logits = torch.bmm(
             neg_item_embeddings, user_embeddings.unsqueeze(-1)
         ).squeeze(-1) / self.temperature
+        if pos_item_biases is not None:
+            pos_logits = pos_logits + pos_item_biases.to(
+                device=pos_logits.device, dtype=pos_logits.dtype
+            ).view(batch_size, 1)
+        if neg_item_biases is not None:
+            neg_logits = neg_logits + neg_item_biases.to(
+                device=neg_logits.device, dtype=neg_logits.dtype
+            )
 
         # Mask accidental false negatives among sampled candidates
         invalid_neg_mask = neg_item_ids == pos_item_ids.unsqueeze(1)
@@ -106,10 +117,19 @@ class SampledSoftmaxLoss(nn.Module):
             all_logits = raw_all_logits
 
         targets = torch.zeros(batch_size, dtype=torch.long, device=all_logits.device)
-        primary_loss = F.cross_entropy(all_logits, targets)
+        if sample_weights is not None:
+            w = sample_weights.to(device=all_logits.device, dtype=all_logits.dtype)
+            per_sample = F.cross_entropy(all_logits, targets, reduction="none")
+            primary_loss = (per_sample * w).sum() / w.sum().clamp_min(1e-8)
+        else:
+            primary_loss = F.cross_entropy(all_logits, targets)
 
         with torch.no_grad():
-            raw_loss = F.cross_entropy(raw_all_logits, targets)
+            if sample_weights is not None:
+                per_sample_raw = F.cross_entropy(raw_all_logits, targets, reduction="none")
+                raw_loss = (per_sample_raw * w).sum() / w.sum().clamp_min(1e-8)
+            else:
+                raw_loss = F.cross_entropy(raw_all_logits, targets)
             masked_ratio = invalid_neg_mask.float().mean().item()
 
         return primary_loss, {
