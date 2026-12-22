@@ -1,0 +1,95 @@
+# Two-Stage Neural Pipeline Configuration: Exp 6 Two-Tower Retrieval -> Exp 8 Cross-Attention Transformer Reranker
+experiment_name: "exp8_cross_attention_reranker"
+seed: 42
+
+data:
+  ratings_csv_path: "./ml-20m/ratings.csv"
+  movies_csv_path: "./ml-20m/movies.csv"
+  artifacts_dir: "./artifacts/exp8_reranker"
+  positive_rating_threshold: 3.5
+  split_strategy: "leave_k_out"
+  min_interactions_for_eval: 6
+  k_val: 2
+  k_test: 2
+  global_val_quantile: 0.90
+  global_test_quantile: 0.95
+  max_history_len: 50
+
+sampling:
+  smoothing_alpha: 1.0
+  num_explicit_negatives: 128
+  strategy: "in_batch"
+  uniform_mix_ratio: 0.25
+
+model:
+  model_type: "feature_two_tower"
+  embedding_dim: 64
+  hidden_dim: 256
+  output_dim: 128
+  use_layer_norm: false
+  normalize_embeddings: true
+  use_causal_history: true
+  use_item_bias: false
+
+loss:
+  type: "in_batch_contrastive"
+  temperature: 0.10
+  use_logq: true
+  mask_duplicates: true
+  mask_known_positives: true
+
+training:
+  learning_rate: 0.001
+  weight_decay: 0.00001
+  embedding_weight_decay: 0.0
+  max_grad_norm: 5.0
+  batch_size: 4096
+  epochs: 8
+  num_workers: 2
+  early_stopping_patience: 5
+  primary_metric: "NDCG@20"
+
+reranker:
+  rerank_top_c: 300
+  rerank_min_interactions_split: 8
+  rerank_k_target_split: 4
+  rerank_max_history_len: 100
+  rerank_slate_size: 64
+  rerank_num_top_hard: 31
+  rerank_num_semi_hard: 32
+  rerank_top_hard_cutoff: 75
+  rerank_emb_dim: 64
+  rerank_d_model: 128
+  rerank_n_heads: 4
+  rerank_n_enc_layers: 2
+  rerank_n_dec_layers: 2
+  rerank_dropout: 0.10
+  rerank_stage1_dropout: 0.25
+  rerank_use_alibi: true
+  rerank_use_rating_emb: true
+  rerank_warm_start_stage1: true
+  rerank_lr: 0.0005
+  rerank_emb_lr: 0.0002
+  rerank_weight_decay: 0.01
+  rerank_warmup_ratio: 0.05
+  rerank_max_grad_norm: 1.0
+  rerank_pairwise_weight: 0.25
+  rerank_margin: 0.50
+  rerank_batch_size: 512
+  rerank_epochs: 8
+  rerank_patience: 3
+  rerank_eval_batch_size: 512
+
+evaluation:
+  ks: [1, 5, 10, 20, 50, 100]
+  user_batch_size: 512
+  eval_every_n_epochs: 1
+
+wandb:
+  enabled: true
+  project: "movielens-two-tower"
+  entity: null
+  group: "exp8_cross_attention_reranker"
+  tags: ["two-stage", "cross-attention", "transformer", "reranker", "movielens-20m"]
+  log_model: false
+  mode: "online"
