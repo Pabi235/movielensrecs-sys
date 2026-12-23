@@ -227,7 +227,7 @@ def build_hybrid_candidate_cache(
     top_c = min(int(top_c), num_movies)
 
     all_u = np.arange(num_users, dtype=np.int32)
-    cls_cands, _ = classical_retriever.retrieve_candidates_batch(
+    cls_cands, _ = classical_retriever.generate_candidates(
         user_ids=all_u,
         seen_items=seen_items,
         top_k=top_c,

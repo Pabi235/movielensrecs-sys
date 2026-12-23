@@ -392,3 +392,41 @@ def test_end_to_end_synthetic_sequential_convergence() -> None:
     history, best_val = trainer.train(log_every=0)
     assert history[-1]["train_loss"] < 0.45 * history[0]["train_loss"]
     assert best_val["Recall@5"] > max(0.75, s1_base_metrics["Recall@5"] + 0.30)
+
+
+def test_hybrid_candidate_cache_with_classical_retriever() -> None:
+    """Verifies ClassicalRetrieverSuite.fit + build_hybrid_candidate_cache end-to-end."""
+    from recommender.gbdt.retrievers import ClassicalRetrieverSuite
+    from recommender.reranking import build_hybrid_candidate_cache
+
+    num_users, num_movies = 12, 30
+    user_map = {u: u for u in range(num_users)}
+    movie_map = {m: m for m in range(num_movies)}
+    rows = [
+        {"userId": u, "movieId": (u * 2 + k) % num_movies, "rating": 4.5, "timestamp": 100 + k}
+        for u in range(num_users)
+        for k in range(6)
+    ]
+    df = pl.DataFrame(rows)
+    seen = {u: set((u * 2 + k) % num_movies for k in range(6)) for u in range(num_users)}
+
+    rng = np.random.default_rng(7)
+    top_c = 15
+    neural_cache = Stage1CandidateCache(
+        cand_ids=np.vstack([rng.permutation(num_movies)[:top_c] for _ in range(num_users)]).astype(np.int32),
+        cand_scores=np.zeros((num_users, top_c), dtype=np.float16),
+        user_embs=rng.normal(size=(num_users, 8)).astype(np.float16),
+        movie_embs=rng.normal(size=(num_movies, 8)).astype(np.float16),
+    )
+    cls_ret = ClassicalRetrieverSuite(num_users=num_users, num_movies=num_movies, svd_dim=6)
+    cls_ret.fit(df, user_map=user_map, movie_map=movie_map)
+    hyb = build_hybrid_candidate_cache(
+        neural_cache=neural_cache,
+        classical_retriever=cls_ret,
+        seen_items=seen,
+        top_c=top_c,
+    )
+    assert hyb.cand_ids.shape == (num_users, top_c)
+    assert hyb.cand_scores.shape == (num_users, top_c)
+    assert np.isfinite(hyb.cand_scores.astype(np.float32)).all()
+
